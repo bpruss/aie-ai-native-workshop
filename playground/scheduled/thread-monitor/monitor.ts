@@ -255,3 +255,31 @@ export function report(
   }
   return { fresh, statusPath };
 }
+
+import { homedir } from 'node:os';
+import { mkdirSync } from 'node:fs';
+import { execFileSync } from 'node:child_process';
+
+export function macNotify(msg: string): void {
+  try {
+    execFileSync('osascript', ['-e', `display notification ${JSON.stringify(msg)} with title "Thread Monitor"`]);
+  } catch (e) {
+    console.error('thread-monitor: notify failed:', (e as Error).message);
+  }
+}
+
+export function main(): void {
+  const home = homedir();
+  const stateDir = join(home, '.thread-monitor');
+  mkdirSync(stateDir, { recursive: true });
+  const now = Date.now();
+  const threads = [
+    ...collectClaude(join(home, '.claude', 'projects'), now),
+    ...collectCodex(join(home, '.codex', 'sessions'), now),
+  ];
+  const { fresh, statusPath } = report(threads, { stateDir, now, notify: macNotify });
+  const waiting = threads.filter((t) => t.status === 'waiting-on-you').length;
+  console.log(`thread-monitor: ${threads.length} active · ${waiting} waiting · ${fresh.length} new banner(s) · ${statusPath}`);
+}
+
+if (import.meta.main) main();
