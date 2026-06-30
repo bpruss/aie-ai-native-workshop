@@ -189,6 +189,25 @@ test('collectClaude: no cwd in transcript falls back to projectsDir basename', (
   expect(threads[0].label).toBe(basename(dir)); // documented fallback: top projectsDir basename
 });
 
+import { parseCodexCwd } from './monitor.ts';
+
+test('parseCodexCwd: clean header line parses via JSON', () => {
+  const head = JSON.stringify({ type: 'session_meta', payload: { cwd: '/Users/me/repos/bar' } });
+  expect(parseCodexCwd(head)).toBe('/Users/me/repos/bar');
+});
+
+test('parseCodexCwd: truncated header (huge base_instructions) still yields cwd via regex', () => {
+  // cwd appears early; the line is then cut mid-base_instructions (no closing brace).
+  const truncated =
+    '{"type":"session_meta","payload":{"cwd":"/Users/me/repos/baz","base_instructions":{"text":"' +
+    'You are Codex...'.repeat(50); // no closing -> JSON.parse fails
+  expect(parseCodexCwd(truncated)).toBe('/Users/me/repos/baz');
+});
+
+test('parseCodexCwd: no cwd anywhere => null', () => {
+  expect(parseCodexCwd('{"type":"event_msg","payload":{"type":"x"}}')).toBeNull();
+});
+
 import { formatLine, renderStatus, type Thread } from './monitor.ts';
 
 const NOW3 = 3_000_000_000_000;

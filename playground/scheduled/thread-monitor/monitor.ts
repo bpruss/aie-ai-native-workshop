@@ -140,6 +140,21 @@ export function labelFromCwd(cwd: string | null, fallback: string): string {
   return cwd ? basename(cwd) : fallback;
 }
 
+// Extract the cwd from a Codex session_meta header. The first line carries a large
+// `base_instructions` blob and is usually longer than HEAD_BYTES, so a clean
+// JSON.parse of the (truncated) line fails — but `cwd` appears early in the line,
+// before the blob, so a regex over the head bytes still finds it.
+export function parseCodexCwd(head: string): string | null {
+  try {
+    const obj = JSON.parse(head.split('\n')[0]) as { payload?: { cwd?: unknown } };
+    if (typeof obj.payload?.cwd === 'string') return obj.payload.cwd;
+  } catch {
+    /* header line longer than HEAD_BYTES — fall through to regex */
+  }
+  const m = head.match(/"cwd"\s*:\s*"((?:[^"\\]|\\.)*)"/);
+  return m ? (JSON.parse(`"${m[1]}"`) as string) : null;
+}
+
 function shortId(stem: string): string {
   // Claude: '<uuid>'; Codex: 'rollout-<ts>-<uuid>'. Take first 8 hex of the uuid.
   const m = stem.match(/([0-9a-f]{8})(?:-[0-9a-f]{4})/i);
@@ -197,13 +212,7 @@ export function collectCodex(sessionsDir: string, now: number): Thread[] {
     const { text, cut } = readTail(file, TAIL_BYTES);
     const a = analyzeTail(text, 'codex', cut);
     const awaitingInput = a.lastEventType === null ? true : a.awaitingInput;
-    let cwd: string | null = null;
-    try {
-      const head = JSON.parse(readHead(file, HEAD_BYTES).split('\n')[0]) as { payload?: { cwd?: unknown } };
-      if (typeof head.payload?.cwd === 'string') cwd = head.payload.cwd;
-    } catch {
-      /* no header cwd */
-    }
+    const cwd = parseCodexCwd(readHead(file, HEAD_BYTES));
     const stem = basename(file, '.jsonl');
     out.push({
       id: shortId(stem),
