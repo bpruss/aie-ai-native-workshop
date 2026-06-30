@@ -215,3 +215,43 @@ export function renderStatus(threads: Thread[], now: number): string {
   const sorted = [...threads].sort((a, b) => RANK[a.status] - RANK[b.status] || a.label.localeCompare(b.label));
   return sorted.map((t) => formatLine(t, now)).join('\n');
 }
+
+import { readFileSync, writeFileSync } from 'node:fs';
+
+export function diffNotifications(
+  nowWaitingIds: string[],
+  prevNotified: string[],
+): { fresh: string[]; next: string[] } {
+  const prev = new Set(prevNotified);
+  return { fresh: nowWaitingIds.filter((id) => !prev.has(id)), next: nowWaitingIds };
+}
+
+function readNotified(path: string): string[] {
+  try {
+    const v = JSON.parse(readFileSync(path, 'utf8'));
+    return Array.isArray(v) ? (v as string[]) : [];
+  } catch {
+    return [];
+  }
+}
+
+export function report(
+  threads: Thread[],
+  opts: { stateDir: string; now: number; notify: (msg: string) => void },
+): { fresh: string[]; statusPath: string } {
+  const { stateDir, now, notify } = opts;
+  const statusPath = join(stateDir, 'status.txt');
+  const notifiedPath = join(stateDir, 'notified.json');
+
+  writeFileSync(statusPath, renderStatus(threads, now) + '\n');
+
+  const waiting = threads.filter((t) => t.status === 'waiting-on-you');
+  const { fresh, next } = diffNotifications(waiting.map((t) => t.id), readNotified(notifiedPath));
+  writeFileSync(notifiedPath, JSON.stringify(next));
+
+  if (fresh.length > 0) {
+    const labels = waiting.filter((t) => fresh.includes(t.id)).map((t) => t.label);
+    notify(`🧵 ${fresh.length} thread${fresh.length > 1 ? 's' : ''} waiting — ${labels.join(', ')}`);
+  }
+  return { fresh, statusPath };
+}

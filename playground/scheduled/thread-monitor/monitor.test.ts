@@ -158,3 +158,33 @@ test('renderStatus sorts waiting first then working then idle', () => {
 test('renderStatus empty case', () => {
   expect(renderStatus([], NOW3)).toContain('no active threads');
 });
+
+import { readFileSync as rfs, mkdtempSync as mkd } from 'node:fs';
+import { join as j } from 'node:path';
+import { tmpdir as tmp } from 'node:os';
+import { diffNotifications, report } from './monitor.ts';
+
+test('diffNotifications returns only newly-waiting ids', () => {
+  const r = diffNotifications(['a', 'b'], ['a']);
+  expect(r.fresh).toEqual(['b']);
+  expect(r.next).toEqual(['a', 'b']);
+});
+
+test('report writes status.txt and notifies once for fresh waiters; second run is silent', () => {
+  const stateDir = mkd(j(tmp(), 'tm-state-'));
+  const NOW = 4_000_000_000_000;
+  const waiting = {
+    id: 'aaaaaaaa', source: 'claude' as const, label: 'foo', file: 'f',
+    mtimeMs: NOW - 180_000, lastEventType: 'assistant', awaitingInput: true, status: 'waiting-on-you' as const,
+  };
+  const msgs1: string[] = [];
+  const r1 = report([waiting], { stateDir, now: NOW, notify: (m) => msgs1.push(m) });
+  expect(rfs(r1.statusPath, 'utf8')).toContain('foo');
+  expect(msgs1.length).toBe(1);
+  expect(msgs1[0]).toContain('foo');
+
+  // second run, same waiter still waiting -> no new banner
+  const msgs2: string[] = [];
+  report([waiting], { stateDir, now: NOW + 1000, notify: (m) => msgs2.push(m) });
+  expect(msgs2.length).toBe(0);
+});
