@@ -30,7 +30,7 @@ test('analyzeTail claude: assistant text block => awaiting input, with cwd', () 
     JSON.stringify({ type: 'user', isMeta: true, message: { content: 'ctx' }, cwd: '/Users/me/repos/foo' }),
     JSON.stringify({ type: 'assistant', message: { content: [{ type: 'text', text: 'done, your turn' }] }, cwd: '/Users/me/repos/foo' }),
   ].join('\n');
-  const r = analyzeTail(text, 'claude');
+  const r = analyzeTail(text, 'claude', true); // cut: first line is a partial tail slice
   expect(r.lastEventType).toBe('assistant');
   expect(r.awaitingInput).toBe(true);
   expect(r.cwd).toBe('/Users/me/repos/foo');
@@ -42,7 +42,7 @@ test('analyzeTail claude: last convo is user/tool_result => working (not awaitin
     JSON.stringify({ type: 'user', message: { content: [{ type: 'tool_result' }] } }),
     JSON.stringify({ type: 'mode', mode: 'x' }), // meta tail line ignored for convo
   ].join('\n');
-  const r = analyzeTail(text, 'claude');
+  const r = analyzeTail(text, 'claude', false);
   expect(r.lastEventType).toBe('user');
   expect(r.awaitingInput).toBe(false);
 });
@@ -52,20 +52,46 @@ test('analyzeTail codex: last event_msg agent_message => awaiting input', () => 
     JSON.stringify({ type: 'response_item', payload: { type: 'reasoning' } }),
     JSON.stringify({ type: 'event_msg', payload: { type: 'agent_message' } }),
   ].join('\n');
-  const r = analyzeTail(text, 'codex');
+  const r = analyzeTail(text, 'codex', false);
   expect(r.lastEventType).toBe('agent_message');
   expect(r.awaitingInput).toBe(true);
   expect(r.cwd).toBeNull();
 });
 
 test('analyzeTail: garbage is total (no throw)', () => {
-  const r = analyzeTail('not json\n{also bad', 'claude');
+  const r = analyzeTail('not json\n{also bad', 'claude', false);
   expect(r.lastEventType).toBeNull();
   expect(r.awaitingInput).toBe(false);
 });
 
+test('analyzeTail claude: single complete line is kept when not cut (short session)', () => {
+  const line = JSON.stringify({ type: 'assistant', message: { content: [{ type: 'text', text: 'hi' }] } });
+  // cut=false: whole file fit in the read, so line 0 is a real record
+  expect(analyzeTail(line, 'claude', false).awaitingInput).toBe(true);
+  expect(analyzeTail(line, 'claude', false).lastEventType).toBe('assistant');
+  // cut=true: line 0 is a partial slice and is dropped
+  expect(analyzeTail(line, 'claude', true).lastEventType).toBeNull();
+});
+
+test('analyzeTail claude: assistant with text AND tool_use in flight is NOT awaiting', () => {
+  const both = JSON.stringify({ type: 'assistant', message: { content: [{ type: 'text' }, { type: 'tool_use', name: 'Bash' }] } });
+  expect(analyzeTail(both, 'claude', false).awaitingInput).toBe(false);
+  const only = JSON.stringify({ type: 'assistant', message: { content: [{ type: 'tool_use', name: 'Bash' }] } });
+  expect(analyzeTail(only, 'claude', false).awaitingInput).toBe(false);
+});
+
+test('analyzeTail codex: last event_msg wins (agent_message then token_count => not awaiting)', () => {
+  const text = [
+    JSON.stringify({ type: 'event_msg', payload: { type: 'agent_message' } }),
+    JSON.stringify({ type: 'event_msg', payload: { type: 'token_count' } }),
+  ].join('\n');
+  const r = analyzeTail(text, 'codex', false);
+  expect(r.lastEventType).toBe('token_count');
+  expect(r.awaitingInput).toBe(false);
+});
+
 import { mkdtempSync, mkdirSync, writeFileSync, utimesSync } from 'node:fs';
-import { join } from 'node:path';
+import { join, basename } from 'node:path';
 import { tmpdir } from 'node:os';
 import { collectClaude, collectCodex, readTail, labelFromCwd } from './monitor.ts';
 
@@ -78,7 +104,17 @@ test('readTail returns only the last maxBytes', () => {
   const f = join(dir, 'big.txt');
   writeFileSync(f, 'X'.repeat(100) + 'TAILMARK');
   const out = readTail(f, 8);
-  expect(out).toBe('TAILMARK');
+  expect(out.text).toBe('TAILMARK');
+  expect(out.cut).toBe(true); // file is 108 bytes, read only the last 8 => started mid-file
+});
+
+test('readTail of a small file reads it whole and reports cut=false', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'tm-tail2-'));
+  const f = join(dir, 'small.txt');
+  writeFileSync(f, 'tiny');
+  const out = readTail(f, 8);
+  expect(out.text).toBe('tiny');
+  expect(out.cut).toBe(false);
 });
 
 test('labelFromCwd uses basename, else fallback', () => {
@@ -128,6 +164,31 @@ test('collectCodex reads cwd from session_meta header', () => {
   expect(threads[0].status).toBe('waiting-on-you');
 });
 
+test('collectClaude: unparsable tail at in-between age fails toward waiting-on-you', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'tm-claude-null-'));
+  const proj = join(dir, '-Users-me-repos-baz');
+  mkdirSync(proj, { recursive: true });
+  const f = join(proj, 'dddddddd-4444.jsonl');
+  writeFileSync(f, 'this is not json at all'); // tail yields lastEventType null
+  utimesSync(f, ageMs(NOW2), ageMs(NOW2 - 5 * 60_000)); // in-between
+  const threads = collectClaude(dir, NOW2);
+  expect(threads.length).toBe(1);
+  expect(threads[0].lastEventType).toBeNull();
+  expect(threads[0].status).toBe('waiting-on-you');
+});
+
+test('collectClaude: no cwd in transcript falls back to projectsDir basename', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'tm-claude-nocwd-'));
+  const proj = join(dir, '-Users-me-repos-qux');
+  mkdirSync(proj, { recursive: true });
+  const f = join(proj, 'eeeeeeee-5555.jsonl');
+  writeFileSync(f, JSON.stringify({ type: 'assistant', message: { content: [{ type: 'text' }] } })); // no cwd field
+  utimesSync(f, ageMs(NOW2), ageMs(NOW2 - 5 * 60_000));
+  const threads = collectClaude(dir, NOW2);
+  expect(threads.length).toBe(1);
+  expect(threads[0].label).toBe(basename(dir)); // documented fallback: top projectsDir basename
+});
+
 import { formatLine, renderStatus, type Thread } from './monitor.ts';
 
 const NOW3 = 3_000_000_000_000;
@@ -153,6 +214,23 @@ test('renderStatus sorts waiting first then working then idle', () => {
   ], NOW3);
   const order = out.split('\n').map((l) => l.match(/\]\s+(\w)/)?.[1]);
   expect(order).toEqual(['a', 'b', 'c']);
+});
+
+test('formatLine: a working thread with real age still shows live 0m, not idle', () => {
+  const t = mk({ status: 'working', label: 'foo', mtimeMs: NOW3 - 45_000, id: 'bbbbbbbb' });
+  const line = formatLine(t, NOW3);
+  expect(line).toContain('live 0m');
+  expect(line).not.toContain('idle');
+});
+
+test('renderStatus: same-status threads sort alphabetically by label', () => {
+  const out = renderStatus([
+    mk({ status: 'working', label: 'zebra' }),
+    mk({ status: 'working', label: 'apple' }),
+  ], NOW3);
+  const labels = out.split('\n').map((l) => l.match(/·\s*(\w+)\s*·/)?.[1] ?? l.split('·')[0].trim().split(/\s+/).pop());
+  // simplest robust check: apple's line comes before zebra's
+  expect(out.indexOf('apple')).toBeLessThan(out.indexOf('zebra'));
 });
 
 test('renderStatus empty case', () => {
@@ -187,4 +265,28 @@ test('report writes status.txt and notifies once for fresh waiters; second run i
   const msgs2: string[] = [];
   report([waiting], { stateDir, now: NOW + 1000, notify: (m) => msgs2.push(m) });
   expect(msgs2.length).toBe(0);
+});
+
+test('report re-arms: a thread that leaves waiting then waits again re-notifies', () => {
+  const stateDir = mkd(j(tmp(), 'tm-rearm-'));
+  const NOW = 5_000_000_000_000;
+  const base = { id: 'aaaaaaaa', source: 'claude' as const, label: 'foo', file: 'f', lastEventType: 'assistant', awaitingInput: true };
+  const waiting: Thread = { ...base, mtimeMs: NOW - 180_000, status: 'waiting-on-you' };
+  const working: Thread = { ...base, mtimeMs: NOW, awaitingInput: false, status: 'working' };
+
+  // run 1: waiting -> one banner
+  const m1: string[] = [];
+  report([waiting], { stateDir, now: NOW, notify: (m) => m1.push(m) });
+  expect(m1.length).toBe(1);
+
+  // run 2: now working -> no banner, and the id must be cleared from notified.json
+  const m2: string[] = [];
+  report([working], { stateDir, now: NOW + 1000, notify: (m) => m2.push(m) });
+  expect(m2.length).toBe(0);
+  expect(rfs(j(stateDir, 'notified.json'), 'utf8')).not.toContain('aaaaaaaa');
+
+  // run 3: waiting again -> re-notify
+  const m3: string[] = [];
+  report([waiting], { stateDir, now: NOW + 2000, notify: (m) => m3.push(m) });
+  expect(m3.length).toBe(1);
 });

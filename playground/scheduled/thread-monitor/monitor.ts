@@ -39,11 +39,14 @@ interface AnyLine {
   payload?: { type?: unknown };
 }
 
-function parseLines(text: string): AnyLine[] {
+// `cut` = the read began mid-file (a tail that may have sliced through a record),
+// so the first line is partial and must be dropped. When the whole file fit in the
+// read (cut=false), line 0 is a complete, legitimate record — keep it, or short and
+// new sessions (one line) lose their only event.
+function parseLines(text: string, cut: boolean): AnyLine[] {
   const raw = text.split('\n');
   const out: AnyLine[] = [];
-  // Drop index 0: a tail read may have started mid-record.
-  for (let i = 1; i < raw.length; i++) {
+  for (let i = cut ? 1 : 0; i < raw.length; i++) {
     const t = raw[i].trim();
     if (!t) continue;
     try {
@@ -58,8 +61,9 @@ function parseLines(text: string): AnyLine[] {
 export function analyzeTail(
   text: string,
   source: 'claude' | 'codex',
+  cut: boolean,
 ): { lastEventType: string | null; awaitingInput: boolean; cwd: string | null } {
-  const lines = parseLines(text);
+  const lines = parseLines(text, cut);
   let cwd: string | null = null;
   for (const l of lines) if (typeof l.cwd === 'string') cwd = l.cwd;
 
@@ -78,7 +82,11 @@ export function analyzeTail(
   if (!last) return { lastEventType: null, awaitingInput: false, cwd };
   let awaiting = false;
   if (last.type === 'assistant' && Array.isArray(last.message?.content)) {
-    awaiting = (last.message!.content as Array<{ type?: string }>).some((b) => b?.type === 'text');
+    const blocks = last.message!.content as Array<{ type?: string }>;
+    // Awaiting input = it spoke (a text block) AND has no tool call still in flight.
+    // A narrate-then-act turn (text + tool_use, tail cut before the tool_result) is
+    // still working, not your turn.
+    awaiting = blocks.some((b) => b?.type === 'text') && !blocks.some((b) => b?.type === 'tool_use');
   }
   return { lastEventType: last.type ?? null, awaitingInput: awaiting, cwd };
 }
@@ -86,22 +94,26 @@ export function analyzeTail(
 import { readdirSync, statSync, openSync, readSync, closeSync } from 'node:fs';
 import { join, basename } from 'node:path';
 
-// Read at most the last maxBytes of a file. Never loads the whole file.
-export function readTail(file: string, maxBytes: number): string {
+// Read at most the last maxBytes of a file. Never loads the whole file. Returns
+// `cut` = whether the read started mid-file (so the first line may be partial).
+export function readTail(file: string, maxBytes: number): { text: string; cut: boolean } {
   try {
     const size = statSync(file).size;
     const start = Math.max(0, size - maxBytes);
     const len = Math.min(size, maxBytes);
     const buf = Buffer.allocUnsafe(len);
     const fd = openSync(file, 'r');
+    let n = 0;
     try {
-      readSync(fd, buf, 0, len, start);
+      // readSync may short-read; only decode the bytes actually read so trailing
+      // uninitialized buffer memory never leaks into the result.
+      n = readSync(fd, buf, 0, len, start);
     } finally {
       closeSync(fd);
     }
-    return buf.toString('utf8');
+    return { text: buf.subarray(0, n).toString('utf8'), cut: start > 0 };
   } catch {
-    return '';
+    return { text: '', cut: false };
   }
 }
 
@@ -112,12 +124,13 @@ export function readHead(file: string, maxBytes: number): string {
     const len = Math.min(size, maxBytes);
     const buf = Buffer.allocUnsafe(len);
     const fd = openSync(file, 'r');
+    let n = 0;
     try {
-      readSync(fd, buf, 0, len, 0);
+      n = readSync(fd, buf, 0, len, 0);
     } finally {
       closeSync(fd);
     }
-    return buf.toString('utf8');
+    return buf.subarray(0, n).toString('utf8');
   } catch {
     return '';
   }
@@ -156,7 +169,11 @@ export function collectClaude(projectsDir: string, now: number): Thread[] {
   for (const file of safeReaddir(projectsDir)) {
     const mtimeMs = mtimeOrNull(file);
     if (mtimeMs === null || now - mtimeMs > COLLECT_WINDOW_MS) continue;
-    const a = analyzeTail(readTail(file, TAIL_BYTES), 'claude');
+    const { text, cut } = readTail(file, TAIL_BYTES);
+    const a = analyzeTail(text, 'claude', cut);
+    // Null-tail fallback: an unparsable/empty tail at in-between age should fail
+    // toward telling you (waiting-on-you), not toward silence.
+    const awaitingInput = a.lastEventType === null ? true : a.awaitingInput;
     const stem = basename(file, '.jsonl');
     out.push({
       id: shortId(stem),
@@ -165,8 +182,8 @@ export function collectClaude(projectsDir: string, now: number): Thread[] {
       file,
       mtimeMs,
       lastEventType: a.lastEventType,
-      awaitingInput: a.awaitingInput,
-      status: classifyStatus({ mtimeMs, awaitingInput: a.awaitingInput }, now),
+      awaitingInput,
+      status: classifyStatus({ mtimeMs, awaitingInput }, now),
     });
   }
   return out;
@@ -177,7 +194,9 @@ export function collectCodex(sessionsDir: string, now: number): Thread[] {
   for (const file of safeReaddir(sessionsDir)) {
     const mtimeMs = mtimeOrNull(file);
     if (mtimeMs === null || now - mtimeMs > COLLECT_WINDOW_MS) continue;
-    const a = analyzeTail(readTail(file, TAIL_BYTES), 'codex');
+    const { text, cut } = readTail(file, TAIL_BYTES);
+    const a = analyzeTail(text, 'codex', cut);
+    const awaitingInput = a.lastEventType === null ? true : a.awaitingInput;
     let cwd: string | null = null;
     try {
       const head = JSON.parse(readHead(file, HEAD_BYTES).split('\n')[0]) as { payload?: { cwd?: unknown } };
@@ -193,8 +212,8 @@ export function collectCodex(sessionsDir: string, now: number): Thread[] {
       file,
       mtimeMs,
       lastEventType: a.lastEventType,
-      awaitingInput: a.awaitingInput,
-      status: classifyStatus({ mtimeMs, awaitingInput: a.awaitingInput }, now),
+      awaitingInput,
+      status: classifyStatus({ mtimeMs, awaitingInput }, now),
     });
   }
   return out;
