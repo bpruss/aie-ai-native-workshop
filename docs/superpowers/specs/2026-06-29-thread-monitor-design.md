@@ -141,18 +141,18 @@ currently bannered. Each run:
   *next* time they wait you get a fresh banner — one banner per wait, never a
   per-run repeat).
 
-### 4. Scheduling (cron)
+### 4. Scheduling (launchd LaunchAgent)
 
-Idempotent crontab append (the installer greps for the marker comment first, only
-adds if absent):
+A per-user **launchd LaunchAgent**, not cron. A LaunchAgent runs inside the GUI
+login session, so `osascript` banners actually appear — notifications fired from
+cron run outside the session and get swallowed (the whole point of the tool is to
+notify, so this matters).
 
-```
-# thread-monitor (workshop block 4)
-*/5 * * * * /opt/homebrew/bin/bun /Users/bpruss/.thread-monitor/monitor.ts >> /Users/bpruss/.thread-monitor/cron.log 2>&1
-```
-
-Absolute `bun` path because cron has a minimal PATH. Errors/output land in
-`cron.log` (no silent failures).
+`install.sh` writes `~/Library/LaunchAgents/com.bpruss.thread-monitor.plist` with an
+absolute `bun` path (launchd has a minimal PATH) and reloads it (`launchctl unload`
+then `load -w` — idempotent). `RunAtLoad` fires one run immediately; `StartInterval
+300` repeats every 5 minutes. Output/errors land in `~/.thread-monitor/run.log` (no
+silent failures).
 
 ## Error handling
 
@@ -161,10 +161,10 @@ Absolute `bun` path because cron has a minimal PATH. Errors/output land in
   the run.
 - `notified.json` missing/corrupt → treat as empty array (you may get one extra
   banner; acceptable).
-- `osascript` absent/failing → log to stderr (→ cron.log), continue; `status.txt`
+- `osascript` absent/failing → log to stderr (→ run.log), continue; `status.txt`
   is still written. The snapshot never depends on the banner.
 
-## Testing (end-to-end, before cron goes in)
+## Testing (end-to-end, before the agent is loaded)
 
 1. **Live dry run:** `bun ~/.thread-monitor/monitor.ts` against the real machine
    (currently ~7 active Claude sessions). Confirm `status.txt` lists real threads
