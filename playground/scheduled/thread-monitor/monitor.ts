@@ -30,3 +30,55 @@ export function classifyStatus(
   if (age > IDLE_MS) return 'idle';
   return input.awaitingInput ? 'waiting-on-you' : 'working';
 }
+
+interface AnyLine {
+  type?: string;
+  isMeta?: boolean;
+  cwd?: unknown;
+  message?: { content?: unknown };
+  payload?: { type?: unknown };
+}
+
+function parseLines(text: string): AnyLine[] {
+  const raw = text.split('\n');
+  const out: AnyLine[] = [];
+  // Drop index 0: a tail read may have started mid-record.
+  for (let i = 1; i < raw.length; i++) {
+    const t = raw[i].trim();
+    if (!t) continue;
+    try {
+      out.push(JSON.parse(t) as AnyLine);
+    } catch {
+      /* skip partial/garbage line */
+    }
+  }
+  return out;
+}
+
+export function analyzeTail(
+  text: string,
+  source: 'claude' | 'codex',
+): { lastEventType: string | null; awaitingInput: boolean; cwd: string | null } {
+  const lines = parseLines(text);
+  let cwd: string | null = null;
+  for (const l of lines) if (typeof l.cwd === 'string') cwd = l.cwd;
+
+  if (source === 'codex') {
+    let last: AnyLine | null = null;
+    for (const l of lines) if (l.type === 'event_msg') last = l;
+    const pt = last && typeof last.payload?.type === 'string' ? (last.payload.type as string) : null;
+    return { lastEventType: pt, awaitingInput: pt === 'agent_message', cwd: null };
+  }
+
+  // claude
+  let last: AnyLine | null = null;
+  for (const l of lines) {
+    if ((l.type === 'user' || l.type === 'assistant') && l.isMeta !== true) last = l;
+  }
+  if (!last) return { lastEventType: null, awaitingInput: false, cwd };
+  let awaiting = false;
+  if (last.type === 'assistant' && Array.isArray(last.message?.content)) {
+    awaiting = (last.message!.content as Array<{ type?: string }>).some((b) => b?.type === 'text');
+  }
+  return { lastEventType: last.type ?? null, awaitingInput: awaiting, cwd };
+}
