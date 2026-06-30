@@ -82,3 +82,120 @@ export function analyzeTail(
   }
   return { lastEventType: last.type ?? null, awaitingInput: awaiting, cwd };
 }
+
+import { readdirSync, statSync, openSync, readSync, closeSync } from 'node:fs';
+import { join, basename } from 'node:path';
+
+// Read at most the last maxBytes of a file. Never loads the whole file.
+export function readTail(file: string, maxBytes: number): string {
+  try {
+    const size = statSync(file).size;
+    const start = Math.max(0, size - maxBytes);
+    const len = Math.min(size, maxBytes);
+    const buf = Buffer.allocUnsafe(len);
+    const fd = openSync(file, 'r');
+    try {
+      readSync(fd, buf, 0, len, start);
+    } finally {
+      closeSync(fd);
+    }
+    return buf.toString('utf8');
+  } catch {
+    return '';
+  }
+}
+
+// Read at most the first maxBytes of a file (Codex header line).
+export function readHead(file: string, maxBytes: number): string {
+  try {
+    const size = statSync(file).size;
+    const len = Math.min(size, maxBytes);
+    const buf = Buffer.allocUnsafe(len);
+    const fd = openSync(file, 'r');
+    try {
+      readSync(fd, buf, 0, len, 0);
+    } finally {
+      closeSync(fd);
+    }
+    return buf.toString('utf8');
+  } catch {
+    return '';
+  }
+}
+
+export function labelFromCwd(cwd: string | null, fallback: string): string {
+  return cwd ? basename(cwd) : fallback;
+}
+
+function shortId(stem: string): string {
+  // Claude: '<uuid>'; Codex: 'rollout-<ts>-<uuid>'. Take first 8 hex of the uuid.
+  const m = stem.match(/([0-9a-f]{8})(?:-[0-9a-f]{4})/i);
+  return m ? m[1] : stem.slice(0, 8);
+}
+
+function safeReaddir(dir: string): string[] {
+  try {
+    return readdirSync(dir, { withFileTypes: true }).flatMap((d) =>
+      d.isDirectory() ? safeReaddir(join(dir, d.name)) : d.isFile() && d.name.endsWith('.jsonl') ? [join(dir, d.name)] : [],
+    );
+  } catch {
+    return [];
+  }
+}
+
+function mtimeOrNull(file: string): number | null {
+  try {
+    return statSync(file).mtimeMs;
+  } catch {
+    return null;
+  }
+}
+
+export function collectClaude(projectsDir: string, now: number): Thread[] {
+  const out: Thread[] = [];
+  for (const file of safeReaddir(projectsDir)) {
+    const mtimeMs = mtimeOrNull(file);
+    if (mtimeMs === null || now - mtimeMs > COLLECT_WINDOW_MS) continue;
+    const a = analyzeTail(readTail(file, TAIL_BYTES), 'claude');
+    const stem = basename(file, '.jsonl');
+    out.push({
+      id: shortId(stem),
+      source: 'claude',
+      label: labelFromCwd(a.cwd, basename(projectsDir)),
+      file,
+      mtimeMs,
+      lastEventType: a.lastEventType,
+      awaitingInput: a.awaitingInput,
+      status: classifyStatus({ mtimeMs, awaitingInput: a.awaitingInput }, now),
+    });
+  }
+  return out;
+}
+
+export function collectCodex(sessionsDir: string, now: number): Thread[] {
+  const out: Thread[] = [];
+  for (const file of safeReaddir(sessionsDir)) {
+    const mtimeMs = mtimeOrNull(file);
+    if (mtimeMs === null || now - mtimeMs > COLLECT_WINDOW_MS) continue;
+    const a = analyzeTail(readTail(file, TAIL_BYTES), 'codex');
+    let cwd: string | null = null;
+    try {
+      const head = JSON.parse(readHead(file, HEAD_BYTES).split('\n')[0]) as { payload?: { cwd?: unknown } };
+      if (typeof head.payload?.cwd === 'string') cwd = head.payload.cwd;
+    } catch {
+      /* no header cwd */
+    }
+    const stem = basename(file, '.jsonl');
+    out.push({
+      id: shortId(stem),
+      source: 'codex',
+      label: labelFromCwd(cwd, 'codex'),
+      file,
+      mtimeMs,
+      lastEventType: a.lastEventType,
+      awaitingInput: a.awaitingInput,
+      status: classifyStatus({ mtimeMs, awaitingInput: a.awaitingInput }, now),
+    });
+  }
+  return out;
+}

@@ -63,3 +63,67 @@ test('analyzeTail: garbage is total (no throw)', () => {
   expect(r.lastEventType).toBeNull();
   expect(r.awaitingInput).toBe(false);
 });
+
+import { mkdtempSync, mkdirSync, writeFileSync, utimesSync } from 'node:fs';
+import { join } from 'node:path';
+import { tmpdir } from 'node:os';
+import { collectClaude, collectCodex, readTail, labelFromCwd } from './monitor.ts';
+
+const NOW2 = 2_000_000_000_000;
+// utimes wants an absolute timestamp in seconds since the epoch.
+const ageMs = (ms: number) => ms / 1000;
+
+test('readTail returns only the last maxBytes', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'tm-tail-'));
+  const f = join(dir, 'big.txt');
+  writeFileSync(f, 'X'.repeat(100) + 'TAILMARK');
+  const out = readTail(f, 8);
+  expect(out).toBe('TAILMARK');
+});
+
+test('labelFromCwd uses basename, else fallback', () => {
+  expect(labelFromCwd('/Users/me/repos/aie-ai-native-workshop', 'fb')).toBe('aie-ai-native-workshop');
+  expect(labelFromCwd(null, 'fb')).toBe('fb');
+});
+
+test('collectClaude classifies a recent waiting session and skips stale ones', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'tm-claude-'));
+  const proj = join(dir, '-Users-me-repos-foo');
+  mkdirSync(proj, { recursive: true });
+  // waiting: assistant text block, mtime 5 min ago
+  const a = join(proj, 'aaaaaaaa-1111.jsonl');
+  writeFileSync(a, [
+    JSON.stringify({ type: 'user', message: { content: 'hi' }, cwd: '/Users/me/repos/foo' }),
+    JSON.stringify({ type: 'assistant', message: { content: [{ type: 'text', text: 'your turn' }] }, cwd: '/Users/me/repos/foo' }),
+  ].join('\n'));
+  utimesSync(a, ageMs(NOW2), ageMs(NOW2 - 5 * 60_000));
+  // stale: 2 hours old -> dropped
+  const b = join(proj, 'bbbbbbbb-2222.jsonl');
+  writeFileSync(b, JSON.stringify({ type: 'assistant', message: { content: [{ type: 'text' }] } }));
+  utimesSync(b, ageMs(NOW2), ageMs(NOW2 - 120 * 60_000));
+
+  const threads = collectClaude(dir, NOW2);
+  expect(threads.length).toBe(1);
+  expect(threads[0].id).toBe('aaaaaaaa');
+  expect(threads[0].label).toBe('foo');
+  expect(threads[0].source).toBe('claude');
+  expect(threads[0].status).toBe('waiting-on-you');
+});
+
+test('collectCodex reads cwd from session_meta header', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'tm-codex-'));
+  const day = join(dir, '2026', '06', '29');
+  mkdirSync(day, { recursive: true });
+  const f = join(day, 'rollout-2026-06-29T15-00-00-cccccccc-3333.jsonl');
+  writeFileSync(f, [
+    JSON.stringify({ type: 'session_meta', payload: { cwd: '/Users/me/repos/bar' } }),
+    JSON.stringify({ type: 'event_msg', payload: { type: 'agent_message' } }),
+  ].join('\n'));
+  utimesSync(f, ageMs(NOW2), ageMs(NOW2 - 5 * 60_000));
+
+  const threads = collectCodex(dir, NOW2);
+  expect(threads.length).toBe(1);
+  expect(threads[0].source).toBe('codex');
+  expect(threads[0].label).toBe('bar');
+  expect(threads[0].status).toBe('waiting-on-you');
+});
