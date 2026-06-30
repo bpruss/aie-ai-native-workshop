@@ -127,3 +127,34 @@ test('collectCodex reads cwd from session_meta header', () => {
   expect(threads[0].label).toBe('bar');
   expect(threads[0].status).toBe('waiting-on-you');
 });
+
+import { formatLine, renderStatus, type Thread } from './monitor.ts';
+
+const NOW3 = 3_000_000_000_000;
+function mk(p: Partial<Thread>): Thread {
+  return { id: 'id123456', source: 'claude', label: 'repo', file: 'f', mtimeMs: NOW3, lastEventType: null, awaitingInput: false, status: 'working', ...p };
+}
+
+test('formatLine shows status, label, source, age, id', () => {
+  const t = mk({ status: 'waiting-on-you', label: 'foo', source: 'claude', mtimeMs: NOW3 - 180_000, id: 'aaaaaaaa' });
+  const line = formatLine(t, NOW3);
+  expect(line).toContain('[waiting-on-you]');
+  expect(line).toContain('foo');
+  expect(line).toContain('claude');
+  expect(line).toContain('idle 3m');
+  expect(line).toContain('aaaaaaaa');
+});
+
+test('renderStatus sorts waiting first then working then idle', () => {
+  const out = renderStatus([
+    mk({ status: 'idle', label: 'c' }),
+    mk({ status: 'working', label: 'b' }),
+    mk({ status: 'waiting-on-you', label: 'a' }),
+  ], NOW3);
+  const order = out.split('\n').map((l) => l.match(/\]\s+(\w)/)?.[1]);
+  expect(order).toEqual(['a', 'b', 'c']);
+});
+
+test('renderStatus empty case', () => {
+  expect(renderStatus([], NOW3)).toContain('no active threads');
+});

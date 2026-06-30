@@ -199,3 +199,19 @@ export function collectCodex(sessionsDir: string, now: number): Thread[] {
   }
   return out;
 }
+
+const RANK: Record<Status, number> = { 'waiting-on-you': 0, working: 1, idle: 2 };
+
+export function formatLine(t: Thread, now: number): string {
+  const mins = Math.round((now - t.mtimeMs) / 60_000);
+  const age = t.status === 'working' ? 'live 0m' : `idle ${mins}m`;
+  const status = `[${t.status}]`.padEnd(17);
+  const label = t.label.padEnd(24);
+  return `${status} ${label} · ${t.source.padEnd(6)} · ${age} · ${t.id}`;
+}
+
+export function renderStatus(threads: Thread[], now: number): string {
+  if (threads.length === 0) return '(no active threads)';
+  const sorted = [...threads].sort((a, b) => RANK[a.status] - RANK[b.status] || a.label.localeCompare(b.label));
+  return sorted.map((t) => formatLine(t, now)).join('\n');
+}
